@@ -1126,6 +1126,7 @@ void Navi48Bringup::nativeBoot() {
 			N48LOG("native-boot: main display EDID: %u byte(s) (%u extension block(s) announced, base block %u byte(s))%s", n, n >= 128u ? ed[126] : 0u, baseLen,
 			       (n >= 128u && ed[126] != 0u && n < 256u) ? "; the extension was not published: only the base block's timings can be listed" : "");
 			n48dcn::mainRatesSetLower(nb_nvram_u32("navi48-mainnodepth") != 1u);      // Rates the link carries only at 8 bpc (NVRAM navi48-mainnodepth=1 = not listed)
+			n48dcn::mainRatesSetHbr3(nb_nvram_u32("navi48-mainhbr3") == 1u);      // Retrain the main link to HBR3 when a timing of this size needs it
 			(void)n48dcn::bind(this);   // The display layer first (with one monitor nothing had bound it here: null read = panic in 0.1.93)
 			uint32_t dp4kRc = 1u;
 			if (n48dcn::dp4kLevel() >= 1u && third == 0u && !dp2 && !hdmic) {

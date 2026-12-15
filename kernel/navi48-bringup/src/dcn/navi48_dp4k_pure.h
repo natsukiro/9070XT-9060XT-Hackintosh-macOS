@@ -23,6 +23,7 @@ constexpr uint32_t kMaxHbr3Fec16bppKhz = 1580831u; // floor(810000 * 4 * 8 * 0.9
 constexpr uint32_t kTier1MaxClockKhz   = 720000u;  // proven 720 MHz SMU floor (no SMU policy relaxation)
 constexpr uint32_t kTier1MaxPixelKhz   = 1439999u; // strictly < 2 * 720 MHz so DPDTO0_INT <= 1
 constexpr uint32_t kTier2MaxClockKhz   = 783000u;  // DID 23 = 782.608 MHz (explicit 750 / 782 MHz SMU floor)
+constexpr uint32_t kTier3MaxClockKhz   = 900000u;  // navi48-mainhbr3: 3440x1440 @ 157 Hz needs 858.25 MHz of pixel
 constexpr uint32_t kMaxModes           = n48mainrates::kMaxRows;
 constexpr uint64_t kConsole4kBytes     = 3840ull * 2160ull * 4ull;
 constexpr uint64_t kCursorBytes        = 64ull * 1024ull;
@@ -114,11 +115,13 @@ inline uint32_t required_floor_mhz(uint32_t tier, uint32_t pixel_khz, uint32_t d
     if (tier < 2u) return 0u;
     if (peak <= 750000u) return 750u;
     if (peak <= kTier2MaxClockKhz) return 782u;
+    if (tier < 3u) return 0u;
+    if (peak <= kTier3MaxClockKhz) return 900u;
     return 0u;
 }
 
 inline uint32_t floor_dml_clock_khz(uint32_t floorMhz) {
-    return floorMhz == 782u ? 782608u : floorMhz == 750u ? 750000u : 720000u;
+    return floorMhz == 900u ? 900000u : floorMhz == 782u ? 782608u : floorMhz == 750u ? 750000u : 720000u;
 }
 
 // Find the preferred 4K@60 (or lowest valid 4K <= 65 Hz) base timing in an EDID.

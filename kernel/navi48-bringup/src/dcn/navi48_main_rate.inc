@@ -26,6 +26,7 @@ struct MainRates {
 };
 MainRates gMain;
 uint32_t gMainLower = 1u;                            // A rate that fits the link only at 8 bpc is listed (NVRAM navi48-mainnodepth=1 = 0)
+volatile uint32_t gMainHbr3 = 0;                     // navi48-mainhbr3=1: retrain the main link to HBR3 when a timing of this size needs it
 volatile uint32_t gMainBusy = 0;                     // a change is running: no vblank sample of the main display, no second change
 thread_call_t gMainCall = nullptr;
 volatile uint32_t gMainClosing = 0;
@@ -45,6 +46,39 @@ bool mainClocks(uint32_t &dispKhz, uint32_t &dppKhz) {
     if (!r.snapshot(s) || !s.clock.ok || !s.clock.dentAgree || !s.clock.chgDone) return false;
     dispKhz = s.clock.dispKhz; dppKhz = s.clock.dppKhz;
     return dispKhz != 0u && dppKhz != 0u;
+}
+// navi48-mainhbr3: retrain the main link from HBR2 to HBR3, once, at boot. The AUX lease and the
+// guard mask of AuxOwnerPhase are deliberately left out: this runs before macOS has asked for its
+// modes, on the main connector only. Failure is terminal for this boot, as dcn41_dp_training.h asks.
+#include "dcn41_dp_link.h"
+struct MainHbr3Ctx { dcn41_aux1_io io; dcn41_aux1_state aux{}; };
+bool mh3RegRead(void *, uint32_t off, uint32_t *v) { *v = dcn_rreg(&gDcn, gDcn.seg[2] + off); return *v != UINT32_MAX; }
+bool mh3RegWrite(void *, uint32_t off, uint32_t v) { amdgpu::WREG32(*gDcn.dev, gDcn.seg[2] + off, v); return true; }
+bool mh3Guard(void *) { return gDcn.dev && gDcn.armed; }
+void mh3Delay(void *, unsigned us) { IODelay(us); }
+bool mh3Pattern(void *, unsigned) { return true; }
+bool mh3Lanes(void *, uint8_t, uint8_t) { return true; }
+bool mh3Wait(void *, unsigned us) { IODelay(us); return true; }
+bool mh3Healthy(void *) { return gDcn.dev && gDcn.armed; }
+bool mh3Write(void *p, uint32_t off, const uint8_t *d, unsigned n) {
+    auto &c = *static_cast<MainHbr3Ctx *>(p);
+    return dcn41_aux1_transfer(&c.io, &c.aux, true, false, off, d, (uint8_t)n) == DCN41_AUX_OK;
+}
+bool mh3Read(void *p, uint32_t off, uint8_t *d, unsigned n) {
+    auto &c = *static_cast<MainHbr3Ctx *>(p);
+    return dcn41_aux1_transfer(&c.io, &c.aux, false, false, off, d, (uint8_t)n) == DCN41_AUX_OK;
+}
+bool mainHbr3Retrain() {
+    MainHbr3Ctx c{};
+    c.io = dcn41_aux1_io{ &c, mh3RegRead, mh3RegWrite, mh3Guard, mh3Delay };
+    dcn41_dp_link l{};
+    l.aux_io = c.io; l.source_ctx = &c;
+    l.pattern = mh3Pattern; l.lanes = mh3Lanes; l.wait = mh3Wait; l.healthy = mh3Healthy;
+    const uint8_t bw = 0x1e;
+    if (!mh3Write(&c, 0x0014u, &bw, 1u)) return false;
+    dcn41_dp_training_config cfg{ true, 500u, 500u, 4u };
+    dcn41_dp_training_state st{};
+    return dcn41_dp_link_train(&l, &cfg) == DCN41_DP_TRAIN_OK;
 }
 // The model's image for a timing on pipe 0: the main display alone, or beside the second display at the rate it scans now.
 bool main_plan(const Edid::DetailedTiming &t, n48dp2r::Image &img) {
@@ -370,8 +404,21 @@ uint32_t mainRatesInit(const uint8_t *edid, uint32_t len) {
            base.pixelClockKHz, base.refreshMilliHz() / 1000u, base.refreshMilliHz() % 1000u);
     const uint32_t linkKhz = (uint32_t)((uint64_t)base.pixelClockKHz * n / m);
     const uint32_t lanesField = cfg & 3u, lanes = lanesField == 3u ? 4u : lanesField == 1u ? 2u : lanesField == 0u ? 1u : 0u;
-    const uint32_t link = n48dp2m::std_link_khz(linkKhz);
+    uint32_t link = n48dp2m::std_link_khz(linkKhz);
     if (!link || !lanes) { char t[96]; snprintf(t, sizeof(t), "link not understood (%u kHz from M %u / N %u, lanes field %u)", linkKhz, m, n, lanesField); return note(7u, t); }
+    // navi48-mainhbr3: HBR2 x4 carries 576000 kHz at 10 bpc; a timing of this size above it needs HBR3.
+    if (gMainHbr3 && link == 540000u && lanes == 4u) {
+        bool need = false; Edid::BaseInfo bi{};
+        if (Edid::parseBaseBlock(edid, len, bi))
+            for (size_t i = 0; i < bi.dtdCount && i < 4u; ++i)
+                if (bi.dtds[i].hActive == base.hActive && bi.dtds[i].vActive == base.vActive &&
+                    bi.dtds[i].pixelClockKHz > n48maindepth::link_max_khz(link, lanes, 10u)) need = true;
+        if (need) {
+            N48LOG("main rates: navi48-mainhbr3: retraining the main link to HBR3");
+            link = mainHbr3Retrain() ? 810000u : link;
+            N48LOG("main rates: navi48-mainhbr3: link is now %u kHz", link);
+        }
+    }
     uint32_t dispKhz = 0, dppKhz = 0;
     if (!mainClocks(dispKhz, dppKhz)) return note(8u, "the display clocks are not readable / not settled");
     // With DisplayID timings read, the firmware's mode can be one that ONE pipe cannot scan (2560x1440 at 240 Hz = 995 MHz: two pipes, ODM).
@@ -393,6 +440,19 @@ uint32_t mainRatesInit(const uint8_t *edid, uint32_t len) {
     n48dp2r::Table *tb = (n48dp2r::Table *)IOMalloc(sizeof(n48dp2r::Table));
     if (!tb) return note(9u, "no memory");
     n48dp2m::build_modes_base(edid, len, base, link, main_plan, *tb, 0u, true);      // Wide = DisplayID + every CTA block
+    // navi48-mainhbr3: the native EDID of this panel carries no 157 Hz timing; the Linux EDID override
+    // does. When the link is HBR3, add it so macOS can list it.
+    if (gMainHbr3 && link == 810000u && tb->n < n48dp2r::kMaxModes) {
+        Edid::DetailedTiming t157{};
+        t157.hActive = 3440u; t157.vActive = 1440u; t157.hSyncOffset = 8u; t157.vSyncOffset = 99u;
+        t157.hSyncWidth = 32u; t157.vSyncWidth = 8u; t157.pixelClockKHz = 858250u;
+        bool seen = false;
+        for (uint32_t i = 0; i < tb->n; ++i) if (n48dp2r::same_raster(tb->m[i].t, t157)) seen = true;
+        if (!seen) {
+            n48dp2r::Mode m{}; m.id = tb->n + 1u; m.t = t157; m.source = 7u; n48dp2r::Image img{};
+            if (main_plan(t157, img)) { m.image = img; tb->m[tb->n++] = m; N48LOG("main rates: navi48-mainhbr3: added 157.000 Hz at 858250 kHz"); }
+        }
+    }
     auto *q = IONew(n48mainrates::Msg, 1), *r = IONew(n48mainrates::Msg, 1);
     uint32_t rc = 0u;
     if (!q || !r) rc = note(9u, "no memory");
@@ -504,6 +564,7 @@ void mainS3Hold(bool on, bool lit, uint32_t linkKhz, uint32_t lanes) {
     __atomic_store_n(&gMainS3Hold, 0u, __ATOMIC_RELEASE);
 }
 void mainRatesSetLower(bool on) { __atomic_store_n(&gMainLower, on ? 1u : 0u, __ATOMIC_RELEASE); }      // Before mainRatesInit
+void mainRatesSetHbr3(bool on) { __atomic_store_n(&gMainHbr3, on ? 1u : 0u, __ATOMIC_RELEASE); }      // Before mainRatesInit
 void mainRatesClose() {
     __atomic_store_n(&gMainClosing, 1u, __ATOMIC_RELEASE);
     if (gMainCall) (void)thread_call_cancel_wait(gMainCall);
